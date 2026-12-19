@@ -15,8 +15,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Project
-        uses: actions/checkout@v4
+      - name: Download Repository
+        run: |
+          curl -L https://github.com/nexcamstudio2026/NEXCAM/archive/refs/heads/main.zip -o repo.zip
+          unzip -o repo.zip -d repo
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -29,11 +31,10 @@ jobs:
 
       - name: Extract Project ZIP
         run: |
-          unzip -o NEXCAM.zip -d project
+          unzip -o repo/NEXCAM-main/NEXCAM.zip -d project
 
       - name: Find Android Project
         run: |
-          find project -name gradlew -type f
           PROJECT=$(find project -name gradlew -type f | head -n 1)
           if [ -z "$PROJECT" ]; then
             echo "gradlew not found"
