@@ -4,7 +4,8 @@ name: NEXCAM APK Builder
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -23,24 +24,22 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract ZIP if needed
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extract Project ZIP
         run: |
-          mkdir -p extracted
-          for z in *.zip; do
-            if [ -f "$z" ]; then
-              unzip -o "$z" -d extracted
-            fi
-          done
+          unzip -o NEXCAM.zip -d project
 
       - name: Find Android Project
         run: |
-          PROJECT=$(find . -name gradlew -type f | head -n 1)
+          find project -name gradlew -type f
+          PROJECT=$(find project -name gradlew -type f | head -n 1)
           if [ -z "$PROJECT" ]; then
-            echo "gradlew not found!"
+            echo "gradlew not found"
             exit 1
           fi
-          DIR=$(dirname "$PROJECT")
-          echo "PROJECT_DIR=$DIR" >> $GITHUB_ENV
+          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> $GITHUB_ENV
 
       - name: Build APK
         run: |
@@ -52,5 +51,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NEXCAM-APK
-          path: '**/build/outputs/apk/debug/*.apk'
+          path: project/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
