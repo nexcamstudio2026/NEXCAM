@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -26,8 +28,9 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
+
+      - name: Accept Android Licenses
+        run: yes | sdkmanager --licenses
 
       - name: Install Android SDK
         run: |
@@ -35,6 +38,14 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "platform-tools"
+
+      - name: Check NEXCAM ZIP
+        run: |
+          if [ ! -f NEXCAM.zip ]; then
+            echo "ERROR: NEXCAM.zip not found in repository root"
+            ls -la
+            exit 1
+          fi
 
       - name: Extract NEXCAM Project
         run: |
@@ -46,7 +57,8 @@ jobs:
           PROJECT=$(find project -name gradlew -type f | head -n 1)
 
           if [ -z "$PROJECT" ]; then
-            echo "ERROR: gradlew not found"
+            echo "ERROR: gradlew not found inside NEXCAM.zip"
+            find project -maxdepth 4 -type f | head -n 100
             exit 1
           fi
 
