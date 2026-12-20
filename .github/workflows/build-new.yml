@@ -29,15 +29,26 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Accept Android Licenses
-        run: yes | sdkmanager --licenses
-
-      - name: Install Android SDK
+      - name: Find Android SDK Manager
         run: |
-          sdkmanager --install \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "platform-tools"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found"
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> $GITHUB_ENV
+
+      - name: Accept Android Licenses
+        run: |
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses
+
+      - name: Install Android SDK Packages
+        run: |
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Check NEXCAM ZIP
         run: |
@@ -54,15 +65,15 @@ jobs:
 
       - name: Find Android Project
         run: |
-          PROJECT=$(find project -name gradlew -type f | head -n 1)
+          PROJECT=$(find project -type f -name gradlew | head -n 1)
 
           if [ -z "$PROJECT" ]; then
-            echo "ERROR: gradlew not found inside NEXCAM.zip"
+            echo "ERROR: gradlew not found in NEXCAM project"
             find project -maxdepth 4 -type f | head -n 100
             exit 1
           fi
 
-          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> $GITHUB_ENV
 
       - name: Build NEXCAM APK
         run: |
