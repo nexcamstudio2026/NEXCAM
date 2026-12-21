@@ -1,5 +1,9 @@
 # Builds the NEXCAM Android debug APK from NEXCAM-clean.zip.
 # Runs automatically on every push to main, or manually from the Actions tab.
+#
+# NOTE: this repository uses the SHA-256 git object format (64-character commit ids).
+# actions/checkout@v4 cannot fetch such commits ("couldn't find remote ref <64-char id>"),
+# so this workflow does NOT use actions/checkout. It gets the zip with a plain git clone instead.
 name: Build NEXCAM Debug APK
 
 on:
@@ -17,15 +21,32 @@ jobs:
     timeout-minutes: 40
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Get NEXCAM-clean.zip (without actions/checkout)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -e
+          if git clone --depth 1 --branch "$BRANCH" \
+               "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" repo_src; then
+            cp repo_src/NEXCAM-clean.zip ./NEXCAM-clean.zip
+          else
+            echo "git clone failed, falling back to the GitHub contents API"
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${REPO}/contents/NEXCAM-clean.zip?ref=${BRANCH}" \
+              -o NEXCAM-clean.zip
+          fi
+          ls -l NEXCAM-clean.zip
 
       - name: Extract NEXCAM-clean.zip (original zip is left untouched)
         run: |
-          test -f NEXCAM-clean.zip
+          set -e
           mkdir -p _build
           unzip -q NEXCAM-clean.zip -d _build
-          GRADLEW=$(find _build -name gradlew -not -path '*/node_modules/*' | head -n 1)
+          GRADLEW=$(find _build -name gradlew | head -n 1)
           test -n "$GRADLEW"
           PROJECT_DIR=$(dirname "$GRADLEW")
           echo "Project folder: $PROJECT_DIR"
@@ -49,7 +70,7 @@ jobs:
       - name: Collect APK
         run: |
           mkdir -p out
-          cp "$PROJECT_DIR/app/build/outputs/apk/debug/"*.apk out/
+          cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk out/
           ls -l out
 
       - name: Upload APK artifact
