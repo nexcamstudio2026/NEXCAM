@@ -1,1 +1,60 @@
+# Builds the NEXCAM Android debug APK from NEXCAM-clean.zip.
+# Runs automatically on every push to main, or manually from the Actions tab.
+name: Build NEXCAM Debug APK
 
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract NEXCAM-clean.zip (original zip is left untouched)
+        run: |
+          test -f NEXCAM-clean.zip
+          mkdir -p _build
+          unzip -q NEXCAM-clean.zip -d _build
+          GRADLEW=$(find _build -name gradlew -not -path '*/node_modules/*' | head -n 1)
+          test -n "$GRADLEW"
+          PROJECT_DIR=$(dirname "$GRADLEW")
+          echo "Project folder: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/"*.apk out/
+          ls -l out
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXCAM-debug-apk
+          path: out/*.apk
+          if-no-files-found: error
