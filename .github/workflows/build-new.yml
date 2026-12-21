@@ -1,1 +1,60 @@
 
+name: NEXCAM APK Builder
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check ZIP file
+        run: |
+          ls -lh
+          test -s NEXCAM-clean.zip
+          file NEXCAM-clean.zip
+          unzip -t NEXCAM-clean.zip
+
+      - name: Extract project
+        run: |
+          mkdir project
+          unzip -q NEXCAM-clean.zip -d project
+
+      - name: Find Gradle project
+        run: |
+          GRADLE_FILE=$(find project -type f -name gradlew | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "ERROR: gradlew not found inside ZIP"
+            find project -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$GRADLE_FILE")" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXCAM-APK
+          path: project/**/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
