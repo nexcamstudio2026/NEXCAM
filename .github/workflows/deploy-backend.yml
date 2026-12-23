@@ -1,0 +1,140 @@
+# Deploys the NEXCAM Cloudflare Worker (backend/ inside NEXCAM-clean.zip).
+# Runs only when you start it: Actions > Deploy NEXCAM backend > Run workflow.
+# Does not use actions/checkout (this repository uses SHA-256 commit ids).
+name: Deploy NEXCAM backend
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-nexcam-backend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Get NEXCAM-clean.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if git clone --depth 1 --branch "$BRANCH" \
+               "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" repo_src; then
+            cp repo_src/NEXCAM-clean.zip ./NEXCAM-clean.zip
+          else
+            echo "git clone failed, using the GitHub contents API"
+            curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.raw" \
+              "https://api.github.com/repos/${REPO}/contents/NEXCAM-clean.zip?ref=${BRANCH}" \
+              -o NEXCAM-clean.zip
+          fi
+
+      - name: Extract backend
+        run: |
+          set -euo pipefail
+          mkdir -p _build
+          unzip -q NEXCAM-clean.zip -d _build
+          TOML=$(find _build -path '*/backend/wrangler.toml' | head -n 1)
+          test -n "$TOML" || { echo "::error::backend/wrangler.toml not found in NEXCAM-clean.zip"; exit 1; }
+          echo "BACKEND_DIR=$(dirname "$TOML")" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run backend tests
+        run: |
+          cd "$BACKEND_DIR"
+          node --test
+
+      - name: Install Wrangler
+        run: npm install -g wrangler@4
+
+      - name: Check secrets and settings
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID GEMINI_API_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::Secret $name is not set"; missing=1; fi
+          done
+          if ! [[ "$FIREBASE_PROJECT_ID" =~ ^[a-z0-9-]+$ ]]; then
+            echo "::error::Variable FIREBASE_PROJECT_ID is missing or is not a Firebase project id"
+            missing=1
+          fi
+          exit "$missing"
+
+      # The backend needs D1 (users, points, daily limits), binding "DB".
+      - name: Create or reuse the D1 database and its tables
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          find_db() {
+            wrangler d1 list --json | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")).find(x=>x.name==="nexcam");console.log(d?d.uuid:"")'
+          }
+          ID=$(cd "$RUNNER_TEMP" && find_db)
+          if [ -z "$ID" ]; then
+            # Created outside the project folder so Wrangler cannot edit wrangler.toml.
+            (cd "$RUNNER_TEMP" && wrangler d1 create nexcam)
+            ID=$(cd "$RUNNER_TEMP" && find_db)
+          fi
+          test -n "$ID" || { echo "::error::Could not create or find the D1 database"; exit 1; }
+          cd "$BACKEND_DIR"
+          sed -i "s/REPLACE_WITH_D1_ID/$ID/; s/REPLACE_WITH_PROJECT_ID/$FIREBASE_PROJECT_ID/" wrangler.toml
+          wrangler d1 execute nexcam --remote --file=schema.sql --yes
+
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ADMOB_REWARDED_UNIT: ${{ vars.ADMOB_REWARDED_UNIT }}
+        run: |
+          set -euo pipefail
+          cd "$BACKEND_DIR"
+          wrangler deploy \
+            --var IMAGE_ENABLED:false \
+            --var ALLOW_TEST_CLAIMS:false \
+            --var ADMOB_REWARDED_UNIT:"$ADMOB_REWARDED_UNIT" | tee "$RUNNER_TEMP/deploy.log"
+
+      - name: Store the Gemini key as a Worker secret
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$BACKEND_DIR"
+          printf '%s' "$GEMINI_API_KEY" | wrangler secret put GEMINI_API_KEY
+
+      - name: Check the live backend
+        run: |
+          set -euo pipefail
+          URL=$(grep -o 'https://[^ ]*\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -n 1) || true
+          test -n "$URL" || { echo "::error::No workers.dev address in the deploy output"; exit 1; }
+          echo "BACKEND_URL: $URL" >> "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3 4 5 6; do
+            if BODY=$(curl -fsS "$URL/health") && [[ "$BODY" == *'"keySet":true'* ]]; then
+              echo "Health check passed: $BODY" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Deployed, but $URL/health did not report ok with the Gemini key set"
+          exit 1
