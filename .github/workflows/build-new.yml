@@ -61,7 +61,8 @@ jobs:
         run: cd "$PROJECT_DIR/backend" && node --test
 
       # Stops here, with a clear message, instead of building an APK whose AI screens cannot work.
-      # These are public app settings, not secrets. This workflow uses no repository secrets.
+      # These are public app settings, not secrets. The Firebase values are read from
+      # app/google-services.json; a non-empty GitHub variable overrides them.
       - name: Check app settings
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
@@ -71,11 +72,22 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           URL=$(printf '%s' "$BACKEND_URL" | tr -d '[:space:]' | sed 's:/*$::')
+
+          JSON="$PROJECT_DIR/app/google-services.json"
+          [ -f "$JSON" ] || fail "app/google-services.json is not in NEXCAM-clean.zip"
+          if [ -z "$FIREBASE_API_KEY" ]; then
+            FIREBASE_API_KEY=$(jq -r '[.client[] | select(.client_info.android_client_info.package_name == "com.nexcam.app")
+              | .api_key[0].current_key][0] // empty' "$JSON")
+            echo "Using the Firebase key from google-services.json"
+          fi
+          if [ -z "$FIREBASE_PROJECT_ID" ]; then
+            FIREBASE_PROJECT_ID=$(jq -r '.project_info.project_id // empty' "$JSON")
+          fi
           KEY=$(printf '%s' "$FIREBASE_API_KEY" | tr -d '[:space:]')
           PROJECT=$(printf '%s' "$FIREBASE_PROJECT_ID" | tr -d '[:space:]')
           [[ "$URL" =~ ^https://[A-Za-z0-9.-]+$ ]] || fail "Variable BACKEND_URL must look like https://name.account.workers.dev"
-          [[ "$KEY" =~ ^[A-Za-z0-9_-]{20,}$ ]] || fail "Variable FIREBASE_WEB_API_KEY is empty or malformed"
-          [[ "$PROJECT" =~ ^[a-z0-9-]+$ ]] || fail "Variable FIREBASE_PROJECT_ID is empty or malformed"
+          [[ "$KEY" =~ ^[A-Za-z0-9_-]{20,}$ ]] || fail "No valid Firebase API key in google-services.json or FIREBASE_WEB_API_KEY"
+          [[ "$PROJECT" =~ ^[a-z0-9-]+$ ]] || fail "No valid Firebase project id in google-services.json or FIREBASE_PROJECT_ID"
 
           HEALTH=$(curl -fsS --retry 3 -m 30 "$URL/health") || fail "Cannot reach $URL/health"
           [[ "$HEALTH" == *'"keySet":true'* ]] || fail "Backend answered without a Gemini key set: $HEALTH"
@@ -87,7 +99,7 @@ jobs:
           case "$REPLY" in
             *INVALID_LOGIN_CREDENTIALS*|*EMAIL_NOT_FOUND*) echo "Firebase key and Email/Password sign-in: OK" ;;
             *PASSWORD_LOGIN_DISABLED*|*OPERATION_NOT_ALLOWED*) fail "Enable Email/Password in Firebase Authentication" ;;
-            *) echo "$REPLY"; fail "Firebase rejected FIREBASE_WEB_API_KEY (see the reply above)" ;;
+            *) echo "$REPLY"; fail "Firebase rejected the API key (see the reply above)" ;;
           esac
 
           {
@@ -105,6 +117,33 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # The same key on every build keeps the SHA-1 registered in Firebase. The key is written
+      # outside the project, never printed, never uploaded, and deleted at the end of the job.
+      - name: Restore and check the signing key
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$DEBUG_KEYSTORE_BASE64" ] || fail "Secret DEBUG_KEYSTORE_BASE64 is not set"
+
+          JSON="$PROJECT_DIR/app/google-services.json"
+          [ -f "$JSON" ] || fail "app/google-services.json is not in NEXCAM-clean.zip"
+          SHA1=$(jq -r '.client[] | select(.client_info.android_client_info.package_name == "com.nexcam.app")
+            | .oauth_client[] | select(.client_type == 1) | .android_info.certificate_hash' "$JSON" | tr 'A-F' 'a-f')
+          [ -n "$SHA1" ] || fail "google-services.json has no SHA-1. Add it in Firebase and download the file again"
+          [ "$(jq -r '.project_info.project_id' "$JSON")" = "$APP_FIREBASE_PROJECT_ID" ] \
+            || fail "Variable FIREBASE_PROJECT_ID does not match google-services.json"
+
+          KEYSTORE="$RUNNER_TEMP/debug.keystore"
+          (umask 077; printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE") 2>/dev/null \
+            || fail "DEBUG_KEYSTORE_BASE64 is not valid Base64. Copy the whole line again"
+          FOUND=$(keytool -list -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey 2>/dev/null \
+            | awk '/SHA1:/ {print $2; exit}' | tr -d ':' | tr 'A-F' 'a-f') || fail "The secret is not a readable debug keystore"
+          [ "$FOUND" = "$SHA1" ] || fail "The key in the secret does not match the SHA-1 in google-services.json"
+          echo "EXPECTED_SHA1=$SHA1" >> "$GITHUB_ENV"
+          echo "Signing key matches Firebase"
+
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
@@ -118,6 +157,7 @@ jobs:
             "-PBACKEND_URL=$APP_BACKEND_URL"
             "-PFIREBASE_API_KEY=$APP_FIREBASE_API_KEY"
             "-PFIREBASE_PROJECT_ID=$APP_FIREBASE_PROJECT_ID"
+            "-PDEBUG_KEYSTORE_FILE=$RUNNER_TEMP/debug.keystore"
           )
           # AdMob variables are optional; without them the test ids in gradle.properties are used.
           for name in ADMOB_APP_ID ADMOB_BANNER_ID ADMOB_REWARDED_ID; do
@@ -140,6 +180,19 @@ jobs:
           mkdir -p out
           cp "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk out/
           ls -l out
+
+      - name: Verify the APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          APK=$(ls out/*.apk | head -n 1)
+          CERTS=$("$APKSIGNER" verify --print-certs "$APK") || { echo "::error::The APK signature is not valid"; exit 1; }
+          FOUND=$(grep -i 'certificate SHA-1 digest' <<<"$CERTS" | awk '{print $NF}' | sort -u)
+          if [ "$FOUND" != "$EXPECTED_SHA1" ]; then
+            echo "::error::The APK is signed with a different key than the one registered in Firebase"
+            exit 1
+          fi
+          echo "- APK signature verified: SHA-1 matches Firebase" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Identify the APK
         run: |
@@ -168,12 +221,14 @@ jobs:
           set -euo pipefail
           APK=$(ls out/*.apk | head -n 1)
           unzip -p "$APK" 'classes*.dex' > "$RUNNER_TEMP/dex.bin"
-          for name in APP_BACKEND_URL APP_FIREBASE_API_KEY; do
+          APP_GOOGLE_WEB_CLIENT_ID=$(jq -r '[.client[].oauth_client[] | select(.client_type == 3)][0].client_id' \
+            "$PROJECT_DIR/app/google-services.json")
+          for name in APP_BACKEND_URL APP_FIREBASE_API_KEY APP_GOOGLE_WEB_CLIENT_ID; do
             if ! grep -aqF -- "${!name}" "$RUNNER_TEMP/dex.bin"; then
               echo "::error::${name#APP_} is not inside the APK"; exit 1
             fi
           done
-          echo "- Verified inside the APK: backend URL $APP_BACKEND_URL and the Firebase web key" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Verified inside the APK: backend URL $APP_BACKEND_URL, the Firebase web key and the Google client id" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -181,3 +236,7 @@ jobs:
           name: NEXCAM-debug-apk
           path: out/*.apk
           if-no-files-found: error
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/debug.keystore"
