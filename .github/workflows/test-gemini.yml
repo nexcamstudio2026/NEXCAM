@@ -1,0 +1,38 @@
+# Checks which Gemini features work with your key. Sends 3 tiny requests and never prints the key.
+# Run it from: Actions > Test Gemini key > Run workflow.
+name: Test Gemini key
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Get NEXCAM-clean.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" repo_src
+          mkdir _build
+          unzip -q repo_src/NEXCAM-clean.zip -d _build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Ask Gemini
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          SCRIPT=$(find _build -path '*/backend/tools/gemini-check.mjs' | head -n 1)
+          test -n "$SCRIPT" || { echo "::error::Upload the new NEXCAM-clean.zip first"; exit 1; }
+          node "$SCRIPT"
