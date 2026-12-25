@@ -105,11 +105,14 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMOB_REWARDED_UNIT: ${{ vars.ADMOB_REWARDED_UNIT }}
+          # Web search stays off unless you add the repository variable WEB_SEARCH_ENABLED = true.
+          WEB_SEARCH_ENABLED: ${{ vars.WEB_SEARCH_ENABLED == 'true' }}
         run: |
           set -euo pipefail
           cd "$BACKEND_DIR"
           wrangler deploy \
             --var IMAGE_ENABLED:false \
+            --var WEB_SEARCH_ENABLED:"$WEB_SEARCH_ENABLED" \
             --var ALLOW_TEST_CLAIMS:false \
             --var ADMOB_REWARDED_UNIT:"$ADMOB_REWARDED_UNIT" | tee "$RUNNER_TEMP/deploy.log"
 
