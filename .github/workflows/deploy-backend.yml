@@ -26,17 +26,9 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if git clone --depth 1 --branch "$BRANCH" \
-               "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" repo_src; then
-            cp repo_src/NEXCAM-clean.zip ./NEXCAM-clean.zip
-          else
-            echo "git clone failed, using the GitHub contents API"
-            curl -fsSL \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github.raw" \
-              "https://api.github.com/repos/${REPO}/contents/NEXCAM-clean.zip?ref=${BRANCH}" \
-              -o NEXCAM-clean.zip
-          fi
+          # Downloads just the ZIP, so no token is written to disk.
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${REPO}/contents/NEXCAM-clean.zip?ref=${BRANCH}" > NEXCAM-clean.zip
 
       - name: Extract backend
         run: |
@@ -48,7 +40,7 @@ jobs:
           echo "BACKEND_DIR=$(dirname "$TOML")" >> "$GITHUB_ENV"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -58,7 +50,7 @@ jobs:
           node --test
 
       - name: Install Wrangler
-        run: npm install -g wrangler@4
+        run: npm install -g wrangler@4.177.0
 
       - name: Check secrets and settings
         env:
@@ -105,13 +97,21 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMOB_REWARDED_UNIT: ${{ vars.ADMOB_REWARDED_UNIT }}
+          LIVE_CONTACT: ${{ vars.LIVE_CONTACT }}
           # Web search stays off unless you add the repository variable WEB_SEARCH_ENABLED = true.
           WEB_SEARCH_ENABLED: ${{ vars.WEB_SEARCH_ENABLED == 'true' }}
+          # Workers AI stays off unless you add the repository variable CF_FREE_PLAN_CONFIRMED = true.
+          CF_FREE_PLAN_CONFIRMED: ${{ vars.CF_FREE_PLAN_CONFIRMED == 'true' }}
+          # Add the repository variable GEMINI_ENABLED = false to stop all Google AI calls.
+          GEMINI_ENABLED: ${{ vars.GEMINI_ENABLED != 'false' }}
         run: |
           set -euo pipefail
           cd "$BACKEND_DIR"
-          wrangler deploy \
-            --var IMAGE_ENABLED:false \
+          CONTACT=()
+          if [ -n "$LIVE_CONTACT" ]; then CONTACT=(--var LIVE_CONTACT:"$LIVE_CONTACT"); fi
+          wrangler deploy "${CONTACT[@]}" \
+            --var CF_FREE_PLAN_CONFIRMED:"$CF_FREE_PLAN_CONFIRMED" \
+            --var GEMINI_ENABLED:"$GEMINI_ENABLED" \
             --var WEB_SEARCH_ENABLED:"$WEB_SEARCH_ENABLED" \
             --var ALLOW_TEST_CLAIMS:false \
             --var ADMOB_REWARDED_UNIT:"$ADMOB_REWARDED_UNIT" | tee "$RUNNER_TEMP/deploy.log"
@@ -126,13 +126,28 @@ jobs:
           cd "$BACKEND_DIR"
           printf '%s' "$GEMINI_API_KEY" | wrangler secret put GEMINI_API_KEY
 
+      # Optional keys for live data. A feature without its key stays off; nothing is billed.
+      - name: Store the live data keys as Worker secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$BACKEND_DIR"
+          if [ -n "$TAVILY_API_KEY" ]; then
+            printf '%s' "$TAVILY_API_KEY" | wrangler secret put TAVILY_API_KEY
+          else
+            echo "::notice::Secret TAVILY_API_KEY is not set, so web and news search stay off"
+          fi
+
       - name: Check the live backend
         run: |
           set -euo pipefail
           URL=$(grep -o 'https://[^ ]*\.workers\.dev' "$RUNNER_TEMP/deploy.log" | head -n 1) || true
           test -n "$URL" || { echo "::error::No workers.dev address in the deploy output"; exit 1; }
           echo "BACKEND_URL: $URL" >> "$GITHUB_STEP_SUMMARY"
-          for i in 1 2 3 4 5 6; do
+          for _ in 1 2 3 4 5 6; do
             if BODY=$(curl -fsS "$URL/health") && [[ "$BODY" == *'"keySet":true'* ]]; then
               echo "Health check passed: $BODY" >> "$GITHUB_STEP_SUMMARY"
               exit 0
