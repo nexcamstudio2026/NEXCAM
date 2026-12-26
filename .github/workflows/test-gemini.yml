@@ -20,11 +20,13 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" repo_src
+          # Downloads just the ZIP, so no token is written to disk.
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${REPO}/contents/NEXCAM-clean.zip?ref=${BRANCH}" > NEXCAM-clean.zip
           mkdir _build
-          unzip -q repo_src/NEXCAM-clean.zip -d _build
+          unzip -q NEXCAM-clean.zip -d _build
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
